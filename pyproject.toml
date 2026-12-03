@@ -19,6 +19,8 @@ dependencies = [
     "bigraph-schema>=0.0.60",
     "process-bigraph>=1.8.5",
     "viva-munk",
+    # The package imports it itself (visualizations, composites), not only through viva-munk.
+    "viva-superpowers",
     "numpy",
     "scipy",
     "plotly",
