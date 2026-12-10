@@ -1,28 +1,55 @@
+# >>> viva-template-provenance >>>
+# This GitHub Actions workflow is GENERATED from viva-template. Do not edit
+# it by hand: your changes are lost the next time it is regenerated, and a
+# hand-edit is invisible to the drift guard.
+#
+# If viva-template's copy of this workflow changes, this file becomes STALE
+# and workspace CI flags it (scripts/check-workflow-freshness.py). Refresh by
+# re-scaffolding, or by copying the current source from
+#   vivarium-collective/viva-template/template/.github/workflows/<template>
+# template: publish-dashboard.yml
+# sha256: 79ce17545d0cd4721f2d44af1b944bc93c8c51fb6445c89201928f727e8eeeae
+# <<< viva-template-provenance <<<
+
 name: Publish read-only workbench
 
-# Build this workspace into a self-contained static SPA and publish it to the
-# gh-pages branch at workbench/ (served at
-# https://vivarium-collective.github.io/viva-tumor-tcell/workbench/). A read-only
-# mirror of every investigation + study on main, browsable with no server.
-# (A legacy /dashboard/ path is kept as a redirect to /workbench/.)
+# Build the workspace into a self-contained static SPA snapshot and publish it as
+# the READ-ONLY mirror of every investigation + study on main — browsable with no
+# server. Ships with every workspace scaffolded from the template; repo-specific
+# bits are derived from the GitHub repo at run time, so there is nothing to edit
+# per workspace.
 #
-# Scaffolded by viva_superpowers.publish_assets.emit(). DEPLOY job
-# (post-merge), not a PR gate; it writes workbench/ (+ a dashboard/ redirect)
-# on gh-pages.
+# TWO PUBLISH MODES, chosen by the repo variable VIVAWORKBENCH_PUBLIC
+# (Settings → Secrets and variables → Actions → Variables):
+#   • unset / "false"  (default) — SUBPATH: publishes to gh-pages at workbench/,
+#     served at <user>.github.io/<repo>/workbench/ (a legacy /dashboard/ redirect
+#     is kept). This is the default for every workspace; nothing changes.
+#   • "true"           — CUSTOM DOMAIN: publishes at the gh-pages ROOT with a
+#     CNAME of <repo>.vivaworkbench.org, served at https://<repo>.vivaworkbench.org/
+#     (the vivaworkbench.org per-workspace subdomain hub). Needs the org wildcard
+#     DNS  *.vivaworkbench.org → vivarium-collective.github.io (already in place).
+#   • "<host>"         — same, but uses that exact domain (e.g. "foo.example.org")
+#     or, if it has no dot, "<value>.vivaworkbench.org".
+#   • "hub"            — HUB: publishes the bundle at <repo>.vivaworkbench.org (as
+#     "true"), but overwrites the subdomain's own entry points so visitors are
+#     funneled to the SINGLE always-latest frontend at vivaworkbench.org:
+#       root  → https://vivaworkbench.org/?ws=<repo>
+#       /path → https://vivaworkbench.org/<repo>/<path>   (the apex path router)
+#     The subdomain still HOSTS its data (api/, study shells, manifest.json) so the
+#     shared frontend reads it cross-origin; only the frozen local UI is bypassed.
+#     Use once the shared frontend is confirmed to render this workspace.
+#
+# One-time setup: Settings → Pages → Source = "Deploy from a branch" → gh-pages
+# (this workflow creates the gh-pages branch on its first run).
+#
+# DEPLOY job (post-merge to main), NOT a PR gate — a failure here never blocks a
+# merge.
 
 on:
   push:
     branches: [main]
     paths:
-      - 'viva_tumor_tcell/**'   # package source: process/step descriptions,
-                                # contracts, composites, visualizations — these
-                                # drive the Registry + loom node contracts, so a
-                                # package change must republish the snapshot
       - 'workspace/**'
-      - 'investigations/**'
-      - 'studies/**'
-      - 'workspace.yaml'
-      - 'reports/figures/**'
       - 'scripts/publish_dashboard.sh'
       - '.github/workflows/publish-dashboard.yml'
   workflow_dispatch:
@@ -38,10 +65,25 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    # Force UTF-8 so file reads don't fall back to the runner's ASCII locale.
+    # Without this, rendering/notebook-export of any investigation whose content
+    # contains non-ASCII bytes (e.g. an em-dash, 0xe2) raises UnicodeDecodeError
+    # and the report HTML is silently dropped from the bundle.
     env:
-      VIVARIUM_WORKBENCH_REQUIRE_LOOM: "1"
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      LANG: C.UTF-8
+      LC_ALL: C.UTF-8
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Workspaces commonly vendor ecosystem deps as git submodules under
+          # external/ and declare them as editable path deps in pyproject
+          # ([tool.uv.sources] … { path = "external/<pkg>", editable = true }).
+          # Without this, the submodule dir is empty, so `uv sync` fails with
+          # "Failed to generate package metadata for <pkg>==0.0.0". A repo with
+          # no submodules treats this as a harmless no-op.
+          submodules: recursive
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
@@ -51,33 +93,69 @@ jobs:
       - name: Set up Python
         run: uv python install 3.12.9
 
-      - name: Install vivarium-workbench + this workspace WITH its deps
-        # The composite generators import viva_munk (physics) + numpy/scipy/plotly,
-        # so the workspace must be installed WITH its dependencies for the
-        # composites to register at publish time — otherwise the snapshot shows
-        # "composite not found in registry" and the Readouts emit-plan is empty.
-        # All of this workspace's deps are on PyPI (viva-munk, numpy, scipy,
-        # plotly, matplotlib via viva-munk), so a full install resolves on a clean
-        # runner. Fall back to --no-deps so a transient dep failure still yields a
-        # (degraded) bundle rather than aborting the publish.
+      - name: Install dependencies (incl. vivarium-workbench)
+        run: uv sync --extra dev || uv sync
+
+      - name: Resolve publish target
+        # SUBPATH (default) vs CUSTOM DOMAIN (gh-pages root + CNAME), chosen by the
+        # repo variable VIVAWORKBENCH_PUBLIC. Default (unset/false) is unchanged.
+        id: target
+        env:
+          VIVAWORKBENCH_PUBLIC: ${{ vars.VIVAWORKBENCH_PUBLIC }}
+          REPO_NAME: ${{ github.event.repository.name }}
         run: |
-          uv venv
-          uv pip install "vivarium-workbench @ git+https://github.com/vivarium-collective/vivarium-workbench.git@main"
-          # viva-munk from git@main, NOT PyPI: the released viva-munk 0.0.2 still
-          # imports spatio_flux (removed on main after that tag), so a PyPI install
-          # makes `import viva_tumor_tcell.core` fail with "No module named
-          # 'spatio_flux'" and no composites register. git@main is spatio_flux-free.
-          uv pip install "viva-munk @ git+https://github.com/vivarium-collective/Viva-munk.git@main"
-          uv pip install -e . \
-            || uv pip install -e . --no-deps \
-            || echo "workspace has no installable build; composites render from spec only"
+          pub="${VIVAWORKBENCH_PUBLIC:-}"
+          if [ "$pub" = "hub" ]; then
+            # HUB: standalone-domain publish + funnel the subdomain into the
+            # single shared frontend at vivaworkbench.org (redirect overlays
+            # written in the Publish step).
+            domain="${REPO_NAME}.vivaworkbench.org"
+            {
+              echo "mode=hub"
+              echo "domain=$domain"
+              echo "ws=${REPO_NAME}"
+              echo "base_path="
+            } >> "$GITHUB_OUTPUT"
+            echo "mode=hub — https://$domain/ hosts data + redirects into https://vivaworkbench.org/?ws=${REPO_NAME}"
+          elif [ -n "$pub" ] && [ "$pub" != "false" ]; then
+            if [ "$pub" = "true" ]; then
+              domain="${REPO_NAME}.vivaworkbench.org"
+            elif printf '%s' "$pub" | grep -q '\.'; then
+              domain="$pub"
+            else
+              domain="${pub}.vivaworkbench.org"
+            fi
+            {
+              echo "mode=domain"
+              echo "domain=$domain"
+              echo "base_path="
+            } >> "$GITHUB_OUTPUT"
+            echo "mode=domain — publishing at https://$domain/"
+          else
+            {
+              echo "mode=subpath"
+              echo "domain="
+              echo "base_path=/${REPO_NAME}/workbench"
+            } >> "$GITHUB_OUTPUT"
+            echo "mode=subpath — publishing at /${REPO_NAME}/workbench/"
+          fi
 
       - name: Build read-only workbench snapshot
+        # Run inside the activated venv so the publish console script is on PATH.
+        # base-path is "" in domain mode (served at the root) and /<repo>/workbench
+        # in subpath mode; the build script omits --base-path when it is empty.
         run: |
           source .venv/bin/activate
-          bash scripts/publish_dashboard.sh reports/published/workbench
+          bash scripts/publish_dashboard.sh \
+            reports/published/workbench \
+            "${{ steps.target.outputs.base_path }}" \
+            "${{ github.server_url }}/${{ github.repository }}"
 
-      - name: Publish to gh-pages (create the branch if absent)
+      - name: Publish to gh-pages
+        env:
+          MODE: ${{ steps.target.outputs.mode }}
+          DOMAIN: ${{ steps.target.outputs.domain }}
+          WS: ${{ steps.target.outputs.ws }}
         run: |
           set -euo pipefail
           if [ ! -f reports/published/workbench/index.html ]; then
@@ -86,35 +164,78 @@ jobs:
           fi
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch origin gh-pages 2>/dev/null || true
-          git worktree add --detach /tmp/ghp HEAD
-          cd /tmp/ghp
-          if git rev-parse --verify origin/gh-pages >/dev/null 2>&1; then
-            git checkout -B gh-pages origin/gh-pages
+          # Worktree on gh-pages, bootstrapping the branch on first publish.
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git fetch origin gh-pages
+            git worktree add /tmp/ghp gh-pages
           else
-            git checkout --orphan gh-pages
-            git rm -rf . >/dev/null 2>&1 || true
-            touch .nojekyll
+            echo "gh-pages does not exist yet — bootstrapping it"
+            git worktree add --detach /tmp/ghp
+            ( cd /tmp/ghp && git checkout --orphan gh-pages && git rm -rf . >/dev/null 2>&1 || true )
           fi
-          rm -rf workbench && mkdir -p workbench
-          cp -R "$GITHUB_WORKSPACE/reports/published/workbench/." workbench/
-          # Legacy /dashboard/ path → redirect to /workbench/ so old links
-          # (README showcase, external bookmarks) keep resolving.
-          rm -rf dashboard && mkdir -p dashboard
-          cat > dashboard/index.html <<'HTML'
+          if [ "$MODE" = "domain" ] || [ "$MODE" = "hub" ]; then
+            # One Pages site == one domain: the bundle IS the gh-pages root. Clear
+            # old tracked content (keep .git), lay down the bundle, write the CNAME.
+            ( cd /tmp/ghp && git rm -rf . >/dev/null 2>&1 || true )
+            cp -R reports/published/workbench/. /tmp/ghp/
+            printf '%s\n' "$DOMAIN" > /tmp/ghp/CNAME
+            if [ "$MODE" = "hub" ]; then
+              # Keep the data (api/, study shells, manifest.json) but overwrite the
+              # subdomain's own entry points so visitors land on the single
+              # always-latest frontend at vivaworkbench.org instead of this frozen
+              # local copy. Study-report shells under studies/<slug>/ are real
+              # files and still serve directly (the shared frontend iframes them).
+              cat > /tmp/ghp/index.html <<HTML
           <!doctype html>
-          <meta charset="utf-8">
-          <title>viva-tumor-tcell</title>
-          <meta http-equiv="refresh" content="0; url=../workbench/">
-          <link rel="canonical" href="../workbench/">
-          <script>location.replace('../workbench/' + location.search + location.hash)</script>
-          <a href="../workbench/">viva-tumor-tcell read-only workbench →</a>
+          <html lang="en"><head><meta charset="utf-8">
+          <meta http-equiv="refresh" content="0; url=https://vivaworkbench.org/?ws=${WS}">
+          <link rel="canonical" href="https://vivaworkbench.org/?ws=${WS}">
+          <title>Vivarium Workbench — ${WS}</title>
+          <script>location.replace("https://vivaworkbench.org/?ws=${WS}" + (location.hash || ""));</script>
+          </head><body style="font:16px/1.5 -apple-system,sans-serif;margin:3rem;color:#5b6472">
+          Opening ${WS} in the Vivarium Workbench… <a href="https://vivaworkbench.org/?ws=${WS}">continue</a>.
+          </body></html>
           HTML
+              cat > /tmp/ghp/404.html <<HTML
+          <!doctype html>
+          <html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex">
+          <title>Vivarium Workbench — ${WS}</title>
+          <script>
+          (function () {
+            try {
+              var p = (location.pathname || "/").replace(/^\/+|\/+\$/g, "");
+              var h = "https://vivaworkbench.org/${WS}" + (p ? "/" + p : "") + (location.search || "") + (location.hash || "");
+              location.replace(h);
+            } catch (e) { location.replace("https://vivaworkbench.org/?ws=${WS}"); }
+          })();
+          </script></head><body style="font:16px/1.5 -apple-system,sans-serif;margin:3rem;color:#5b6472">
+          Opening in the Vivarium Workbench… <a href="https://vivaworkbench.org/${WS}">continue</a>.
+          </body></html>
+          HTML
+            fi
+          else
+            rm -rf /tmp/ghp/workbench
+            mkdir -p /tmp/ghp/workbench
+            cp -R reports/published/workbench/. /tmp/ghp/workbench/
+            # Legacy /dashboard/ path → redirect to /workbench/.
+            mkdir -p /tmp/ghp/dashboard
+            printf '<!doctype html><meta http-equiv="refresh" content="0; url=../workbench/">\n' > /tmp/ghp/dashboard/index.html
+          fi
+          touch /tmp/ghp/.nojekyll
+          cd /tmp/ghp
           git add -A
           if git diff --cached --quiet; then
             echo "read-only workbench snapshot unchanged; skipping commit"
           else
             git commit -m "gh-pages: republish read-only workbench (automated, ${GITHUB_SHA::7})"
             git push origin gh-pages
-            echo "published read-only workbench to gh-pages:workbench/ (+ dashboard/ redirect)"
+            if [ "$MODE" = "domain" ]; then
+              echo "published read-only workbench to https://$DOMAIN/"
+            else
+              echo "published read-only workbench to gh-pages:workbench/"
+            fi
           fi
+
+      # The README's workbench link + badges are kept fresh by `vivarium-workbench
+      # gen-readme` (run in development, checked by workspace-ci) — no separate
+      # README-banner step here.
