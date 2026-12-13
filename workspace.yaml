@@ -1,5 +1,6 @@
 schema_version: 2
 name: viva-tumor-tcell
+avatar: assets/avatar.svg  # rail icon in the workbench
 created: "2026-09-08"
 package_path: viva_tumor_tcell
 # Single-generation: the whole population lives in the `cells` map; per-cell
